@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#111111">
+<title>TT Batch — загрузчик видео</title>
+<style>
+:root{color-scheme:dark;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:#0d0d0f;color:#f7f7f8;min-height:100vh;padding:28px 16px}
+main{max-width:680px;margin:6vh auto;background:#17171b;border:1px solid #2a2a31;border-radius:24px;padding:26px;box-shadow:0 18px 60px #0006}
+h1{font-size:28px;margin:0 0 8px;letter-spacing:-.7px}
+.sub{color:#a7a7b0;margin:0 0 24px;line-height:1.5}
+label{display:block;font-weight:600;margin-bottom:10px}
+textarea{width:100%;min-height:210px;resize:vertical;border:1px solid #383841;border-radius:15px;background:#101014;color:white;padding:15px;font:15px/1.5 ui-monospace,monospace;outline:none}
+textarea:focus{border-color:#f04b78}
+.row{display:flex;justify-content:space-between;align-items:center;color:#aaaab4;font-size:13px;margin:10px 2px 18px}
+button{width:100%;border:0;border-radius:14px;padding:16px;background:linear-gradient(100deg,#fe2c55,#25f4ee);color:#09090b;font-weight:800;font-size:16px;cursor:pointer}
+button:disabled{opacity:.5;cursor:wait}
+#status{margin-top:16px;white-space:pre-wrap;color:#d4d4dc;line-height:1.5}
+#save{margin-top:12px;background:#fff}
+#reset{color:inherit}
+.note{font-size:12px;color:#85858f;line-height:1.5;margin-top:22px}
+.pill{display:inline-block;background:#292930;border-radius:99px;padding:5px 9px;font-size:12px;color:#c8c8d0;margin-bottom:16px}
+</style>
+</head>
+<body>
+<main>
+  <div class="pill">ПАКЕТНАЯ ЗАГРУЗКА · 100+ ССЫЛОК</div>
+  <h1>TikTok Batch</h1>
+  <p class="sub">Вставь ссылки на видео — по одной на строку. Видео загружаются пачками по 10: после каждой нажми «Сохранить» и выбери «Сохранить видео» в меню iPhone.</p>
+  <label for="urls">Ссылки TikTok</label>
+  <textarea id="urls" placeholder="https://www.tiktok.com/@user/video/123...&#10;https://vm.tiktok.com/..."></textarea>
+  <div class="row"><span id="count">0 ссылок</span><span><a href="#" id="reset">Забыть сохранённые</a></span></div>
+  <button id="go">Скачать все видео</button>
+  <button id="save" hidden></button>
+  <div id="status" role="status"></div>
+  <p class="note">Сохраняй только видео, которые принадлежат тебе или на которые у тебя есть разрешение. Приватные ролики и контент с ограниченным доступом не поддерживаются.</p>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const input=$("urls"),go=$("go"),save=$("save"),status=$("status");
+const BATCH=10;
+const store={get:k=>{try{return localStorage.getItem(k)}catch{return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch{}}};
+let done=new Set(JSON.parse(store.get("done")||"[]")),busy=false;
+const RE=/https?:\/\/(?:[a-z]+\.)?tiktok\.com\/[^\s,<>"]*?(?=https?:\/\/|[\s,<>"]|$)/gi;
+const links=()=>[...new Set(input.value.match(RE)||[])];
+function update(){
+  const all=links(),old=all.filter(u=>done.has(u)).length;
+  $("count").textContent=`Ссылок: ${all.length}`+(old?`, уже сохранено: ${old}`:"");
+  go.disabled=busy||all.length===old;
+}
+input.value=store.get("text")||"";
+input.addEventListener("input",()=>{store.set("text",input.value);update()});
+$("reset").onclick=e=>{e.preventDefault();done.clear();store.set("done","[]");update()};
+update();
+
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function fetchVideo(url){
+  for(let attempt=1;;attempt++){
+    const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),180000);
+    try{
+      const r=await fetch("/api/video",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url}),signal:ctl.signal});
+      if(r.ok)return await r.blob();
+      if(r.status<500)return null;
+    }catch{}finally{clearTimeout(timer)}
+    if(attempt===3)return null;
+    await sleep(5000*attempt);
+  }
+}
+
+// ждём нажатия: iPhone открывает меню «Поделиться» только по тапу
+function offer(files,urls){
+  return new Promise(resolve=>{
+    const finish=()=>{urls.forEach(u=>done.add(u));store.set("done",JSON.stringify([...done]));save.hidden=true;update();resolve()};
+    save.textContent=`Сохранить ${files.length} видео`;
+    save.hidden=false;
+    save.onclick=async()=>{
+      if(navigator.canShare&&navigator.canShare({files})){
+        try{await navigator.share({files});finish()}
+        catch(e){status.textContent="Не сохранено. Нажми кнопку ещё раз."}
+      }else{
+        for(const f of files){
+          const a=document.createElement("a");a.href=URL.createObjectURL(f);a.download=f.name;
+          document.body.appendChild(a);a.click();a.remove();
+          setTimeout(()=>URL.revokeObjectURL(a.href),60000);await sleep(500);
+        }
+        finish();
+      }
+    };
+  });
+}
+
+go.onclick=async()=>{
+  const queue=links().filter(u=>!done.has(u)),failed=[];
+  busy=true;input.readOnly=true;update();
+  let lock;try{lock=await navigator.wakeLock.request("screen")}catch{}
+  for(let i=0;i<queue.length;i+=BATCH){
+    const files=[],urls=[],part=queue.slice(i,i+BATCH);
+    for(let j=0;j<part.length;j++){
+      status.textContent=`Загружаю ${i+j+1} из ${queue.length}. Не закрывай страницу.`;
+      const blob=await fetchVideo(part[j]);
+      if(blob){files.push(new File([blob],`tiktok_${Date.now()}_${i+j+1}.mp4`,{type:"video/mp4"}));urls.push(part[j])}
+      else failed.push(part[j]);
+    }
+    if(files.length){status.textContent="Пачка готова, сохрани её.";await offer(files,urls)}
+  }
+  busy=false;input.readOnly=false;update();
+  if(lock)lock.release().catch(()=>{});
+  status.textContent=failed.length?`Готово. Не скачались (${failed.length}):\n${failed.join("\n")}\nМожно нажать «Скачать все видео» ещё раз.`:"Готово! Все видео обработаны.";
+};
+</script>
+</body>
+</html>
